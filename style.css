@@ -27,3 +27,6 @@
 .stss-panel .stss-actions { padding-top: 8px; border-top: 1px solid var(--stss-line); }
 .stss-panel .stss-preview-screen[data-full="true"] { gap: 4rem; }
 .stss-panel .stss-preview-logo[hidden] { display: none !important; }
+.stss-panel .stss-motion-frame { position: relative; aspect-ratio: 1; overflow: hidden; pointer-events: none; }
+.stss-panel .stss-gif-layer { position: absolute; inset: 0; }
+.stss-panel .stss-motion-frame[hidden] { display: none !important; }

@@ -1,4 +1,5 @@
-import { OUTPUT, clamp, makeFrame, moveFrame, zoomFrame, drawFrame } from './crop.js';
+import { OUTPUT, clamp, makeFrame, moveFrame, zoomFrame, drawFrame, frameRect } from './crop.js';
+import { isGif, inspectGif, MAX_GIF_BYTES } from './gif.js';
 
 const API = '/api/plugins/st-splash-studio';
 const DEFAULT_LOGO = '/img/logo.png';
@@ -21,6 +22,7 @@ const template = `
                 <figcaption>裁剪画布 · 512 × 512</figcaption>
                 <div class="stss-crop">
                     <canvas class="stss-canvas" width="512" height="512" tabindex="0" aria-label="拖动图片调整位置，也可用方向键移动"></canvas>
+                    <div class="stss-gif-layer stss-motion-frame" hidden><img alt="" draggable="false"></div>
                     <div class="stss-empty">选择一张图片</div>
                 </div>
             </figure>
@@ -30,6 +32,7 @@ const template = `
                     <div class="stss-preview-screen">
                         <img class="stss-preview-logo" alt="默认 Logo 预览" src="/img/logo.png">
                         <canvas class="stss-preview-canvas stss-preview-logo" width="512" height="512" aria-label="自定义 Logo 预览" hidden></canvas>
+                        <div class="stss-gif-preview stss-preview-logo stss-motion-frame" aria-label="GIF 动图预览" hidden><img alt="" draggable="false"></div>
                         <i class="fa-solid fa-gear" aria-hidden="true"></i>
                         <span class="stss-preview-text">Initializing…</span>
                     </div>
@@ -47,7 +50,7 @@ const template = `
             <label class="stss-label" for="stss-size">显示宽度 <output class="stss-size-val">150 px</output></label>
             <input id="stss-size" type="range" min="64" max="320" step="1" value="150">
         </div>
-        <p class="stss-note">拖动调整位置，滚轮或滑块调整缩放。透明背景会保留；保存后的图标是裁剪结果。</p>
+        <p class="stss-note">拖动调整位置，滚轮或滑块调整缩放。透明背景会保留；GIF 保留原始动画及裁剪参数（最大 3 MiB）。</p>
         <div class="stss-row stss-actions">
             <button type="button" class="menu_button stss-test">全屏预览</button>
             <button type="button" class="menu_button stss-save stss-primary">保存开屏</button>
@@ -75,9 +78,35 @@ function loadImage(url) {
     return new Promise((resolve, reject) => {
         const image = new Image();
         image.onload = () => resolve(image);
-        image.onerror = () => reject(new Error('无法解码图片，请使用有效的 PNG、JPEG 或 WebP。'));
+        image.onerror = () => reject(new Error('无法解码图片，请使用有效的 PNG、JPEG、WebP 或 GIF。'));
         image.src = url;
     });
+}
+function gifDataUrl(bytes) {
+    return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(new Error('读取 GIF 失败。'));
+        reader.readAsDataURL(new Blob([bytes], { type: 'image/gif' }));
+    });
+}
+function updateGifLayer(layer, dataUrl, frame) {
+    const img = layer.querySelector('img');
+    if (!dataUrl || !frame) {
+        layer.hidden = true;
+        img.removeAttribute('src');
+        return;
+    }
+    const rect = frameRect(frame);
+    const percent = value => value / OUTPUT * 100 + '%';
+    if (img.getAttribute('src') !== dataUrl) img.src = dataUrl;
+    Object.assign(img.style, {
+        position: 'absolute',
+        width: percent(rect.width), height: percent(rect.height),
+        left: percent(rect.left), top: percent(rect.top),
+        maxWidth: 'none', maxHeight: 'none', objectFit: 'fill',
+    });
+    layer.hidden = false;
 }
 function sourceSize(width, height) {
     if (!width || !height || width * height > MAX_PIXELS) throw new Error('图片分辨率过大，请先将其缩小至 3200 万像素以内。');
@@ -106,33 +135,41 @@ function install() {
     const preview = $('.stss-preview-logo');
     const previewCanvas = $('.stss-preview-canvas');
     const previewCtx = previewCanvas.getContext('2d');
+    const gifLayer = $('.stss-gif-layer'), gifPreview = $('.stss-gif-preview');
     const zoom = $('#stss-zoom'), size = $('#stss-size'), file = $('.stss-file');
-    let source = null, frame = null, backendReady = false, busy = false, edited = false, currentEnabled = false;
+    let source = null, gif = null, frame = null, backendVersion = '', backendReady = false, busy = false, edited = false, currentEnabled = false;
     let drag = null, renderPending = false, sourceGeneration = 0;
     function status(message, error = false) {
         const target = $('.stss-status');
         target.textContent = message;
         target.dataset.error = String(error);
     }
+    function supportsGif() {
+        const [major, minor] = backendVersion.split('.').map(Number);
+        return major > 0 || (major === 0 && minor >= 2);
+    }
     function refreshControls() {
         for (const elem of root.querySelectorAll('[data-edit]')) elem.disabled = busy || !source;
         $('.stss-upload').disabled = busy;
         size.disabled = busy || !source;
-        $('.stss-save').disabled = busy || !source || !backendReady || !edited;
+        $('.stss-save').disabled = busy || !source || !backendReady || !edited || (Boolean(gif) && !supportsGif());
         $('.stss-reset').disabled = busy || !backendReady || (!currentEnabled && !source);
         $('.stss-test').disabled = busy;
         $('.stss-empty').hidden = Boolean(source);
     }
     function renderNow() {
         renderPending = false;
-        drawFrame(ctx, source, frame);
+        drawFrame(ctx, gif ? null : source, frame);
         preview.hidden = Boolean(source);
-        previewCanvas.hidden = !source;
+        previewCanvas.hidden = !source || Boolean(gif);
         previewCtx.clearRect(0, 0, OUTPUT, OUTPUT);
-        if (source) previewCtx.drawImage(canvas, 0, 0);
+        if (source && !gif) previewCtx.drawImage(canvas, 0, 0);
+        updateGifLayer(gifLayer, gif, frame);
+        updateGifLayer(gifPreview, gif, frame);
         const previewWidth = Math.min(50, Number(size.value) / 6) + '%';
         preview.style.width = previewWidth;
         previewCanvas.style.width = previewWidth;
+        gifPreview.style.width = previewWidth;
         zoom.value = String(Math.round((frame?.zoom ?? 1) * 100));
         $('.stss-zoom-val').textContent = zoom.value + '%';
         $('.stss-size-val').textContent = size.value + ' px';
@@ -146,12 +183,16 @@ function install() {
     }
     function edit() {
         edited = true;
-        if (backendReady) status('有未保存的修改');
+        if (backendReady) {
+            if (gif && !supportsGif()) status('GIF 可预览，但保存前请更新服务端插件至 0.2.0。', true);
+            else status('有未保存的修改');
+        }
         render();
     }
-    function useSource(next) {
+    function useSource(next, animated = null, savedFrame = null) {
         source = next;
-        frame = makeFrame(next.naturalWidth || next.width, next.naturalHeight || next.height);
+        gif = animated;
+        frame = savedFrame || makeFrame(next.naturalWidth || next.width, next.naturalHeight || next.height);
         render();
     }
     async function refreshState() {
@@ -159,11 +200,13 @@ function install() {
         busy = true; refreshControls();
         try {
             const result = await api('/state');
+            backendVersion = String(result.version || '');
             backendReady = true;
             currentEnabled = result.enabled === true;
             if (currentEnabled && result.image) {
                 const image = await loadImage(result.image);
-                useSource(image);
+                const animated = result.format === 'gif' && result.image.startsWith('data:image/gif;base64,');
+                useSource(image, animated ? result.image : null, animated ? result.frame : null);
                 size.value = String(result.size);
             }
             edited = false;
@@ -186,9 +229,22 @@ function install() {
         const url = URL.createObjectURL(selected);
         busy = true; refreshControls();
         try {
-            const img = await loadImage(url);
-            if (generation !== sourceGeneration) return;
-            useSource(downsample(img));
+            const head = new Uint8Array(await selected.slice(0, 6).arrayBuffer());
+            const animated = isGif(head) || selected.type === 'image/gif';
+            if (animated) {
+                if (selected.size > MAX_GIF_BYTES) throw new Error('GIF 超过 3 MiB，请先压缩。');
+                const bytes = new Uint8Array(await selected.arrayBuffer());
+                const info = inspectGif(bytes);
+                const data = await gifDataUrl(bytes);
+                const img = await loadImage(data);
+                if (img.naturalWidth !== info.width || img.naturalHeight !== info.height) throw new Error('GIF 尺寸与文件头不一致。');
+                if (generation !== sourceGeneration) return;
+                useSource(img, data);
+            } else {
+                const img = await loadImage(url);
+                if (generation !== sourceGeneration) return;
+                useSource(downsample(img));
+            }
             edit();
         } catch (error) { status(error.message, true); }
         finally { URL.revokeObjectURL(url); busy = false; render(); }
@@ -246,10 +302,22 @@ function install() {
         Object.assign(dialog.style, { position: 'fixed', inset: '0', width: '100vw', height: '100dvh', maxWidth: 'none', maxHeight: 'none', padding: '0', margin: '0', border: '0', background: '#242425', color: '#eee' });
         const body = document.createElement('div');
         Object.assign(body.style, { width: '100%', height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'center', alignItems: 'center', gap: '4rem' });
-        const image = document.createElement('img');
-        image.src = source ? canvas.toDataURL('image/png') : DEFAULT_LOGO;
-        image.alt = '当前开屏 Logo';
-        Object.assign(image.style, { width: 'min(' + (source ? Number(size.value) : 150) + 'px, 50%)', height: 'auto', filter: 'drop-shadow(0 4px 8px rgba(0,0,0,.3))' });
+        let image;
+        if (gif) {
+            image = document.createElement('div');
+            image.className = 'stss-full-gif stss-motion-frame';
+            image.setAttribute('aria-label', '当前开屏 GIF');
+            const motion = document.createElement('img');
+            motion.alt = '';
+            image.append(motion);
+            Object.assign(image.style, { position: 'relative', overflow: 'hidden', width: 'min(' + Number(size.value) + 'px, 50vw)', aspectRatio: '1', filter: 'drop-shadow(0 4px 8px rgba(0,0,0,.3))' });
+            updateGifLayer(image, gif, frame);
+        } else {
+            image = document.createElement('img');
+            image.src = source ? canvas.toDataURL('image/png') : DEFAULT_LOGO;
+            image.alt = '当前开屏 Logo';
+            Object.assign(image.style, { width: 'min(' + (source ? Number(size.value) : 150) + 'px, 50%)', height: 'auto', filter: 'drop-shadow(0 4px 8px rgba(0,0,0,.3))' });
+        }
         const gear = document.createElement('i');
         gear.className = 'fa-solid fa-gear fa-spin fa-3x';
         const heading = document.createElement('h2'); heading.textContent = 'Initializing…';
@@ -263,11 +331,11 @@ function install() {
         dialog.showModal();
     });
     $('.stss-save').addEventListener('click', async () => {
-        if (busy || !source || !backendReady || !edited) return;
+        if (busy || !source || !backendReady || !edited || (gif && !supportsGif())) return;
         busy = true; refreshControls(); status('正在保存…');
         try {
             renderNow();
-            await api('/save', 'POST', { image: canvas.toDataURL('image/png'), size: Number(size.value) });
+            await api('/save', 'POST', { image: gif || canvas.toDataURL('image/png'), size: Number(size.value), ...(gif ? { frame: { mode: frame.mode, zoom: frame.zoom, x: frame.x, y: frame.y } } : {}) });
             currentEnabled = true; edited = false;
             status('已保存。刷新酒馆即可看到新图标。');
         } catch (error) { status(error.message, true); }
@@ -279,7 +347,7 @@ function install() {
         busy = true; refreshControls();
         try {
             await api('/reset', 'POST', {});
-            source = null; frame = null; currentEnabled = false; edited = false; size.value = '150';
+            source = null; gif = null; frame = null; currentEnabled = false; edited = false; size.value = '150';
             status('已恢复默认。刷新页面后生效。'); render();
         } catch (error) { status(error.message, true); }
         finally { busy = false; refreshControls(); }

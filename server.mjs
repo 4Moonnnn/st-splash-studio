@@ -2,6 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { inflateSync } from 'node:zlib';
+import { inspectGif, MAX_GIF_BYTES } from './gif.js';
+import { OUTPUT, makeFrame, bounds, moveFrame, frameRect } from './crop.js';
 
 export const info = {
     id: 'st-splash-studio',
@@ -14,6 +16,10 @@ const END = '/* ST SPLASH STUDIO END */';
 const SELECTOR = '#loader.splash-screen .splash-logo';
 const MAX_PNG = 1_200_000;
 const MAX_CSS = 8_000_000;
+// Transparent 1×1 PNG; replaces the original visible image while the GIF is
+// painted as a cropped CSS background. The source GIF bytes are never rewritten.
+const BLANK_PIXEL = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGBgAAAABQABpfZFQAAAAABJRU5ErkJggg==';
+const GIF_PREFIX = 'data:image/gif;base64,';
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const crcTable = Uint32Array.from({ length: 256 }, (_, i) => {
     let value = i;
@@ -87,6 +93,49 @@ export function validatedPng(dataUrl) {
     return 'data:image/png;base64,' + Buffer.concat(parts).toString('base64');
 }
 
+export function validatedGif(dataUrl) {
+    if (typeof dataUrl !== 'string' || dataUrl.length > GIF_PREFIX.length + Math.ceil(MAX_GIF_BYTES / 3) * 4
+        || !/^data:image\/gif;base64,[A-Za-z0-9+/]+={0,2}$/.test(dataUrl)) {
+        throw new Error('请上传有效的 GIF 动图（最大 3 MiB）。');
+    }
+    const encoded = dataUrl.slice(GIF_PREFIX.length);
+    const bytes = Buffer.from(encoded, 'base64');
+    if (bytes.toString('base64') !== encoded) throw new Error('GIF Base64 数据无效。');
+    return { image: dataUrl, ...inspectGif(bytes) };
+}
+
+export function normalizeGifFrame(input, gif) {
+    if (!input || !['contain', 'cover'].includes(input.mode)
+        || ![input.zoom, input.x, input.y].every(Number.isFinite)
+        || input.zoom < 0.15 || input.zoom > 6) throw new Error('GIF 裁剪参数无效。');
+    const frame = makeFrame(gif.width, gif.height, input.mode);
+    frame.zoom = input.zoom;
+    const { maxX, maxY } = bounds(frame);
+    if (Math.abs(input.x) > maxX + 1e-6 || Math.abs(input.y) > maxY + 1e-6)
+        throw new Error('GIF 裁剪位置超出范围。');
+    return moveFrame(frame, input.x, input.y);
+}
+
+export function makeGifBlock(gif, size, frame) {
+    const rect = frameRect(frame);
+    const n = value => Number(value.toFixed(8));
+    const position = value => 'calc(' + n(value / OUTPUT) + ' * var(--stss-logo-size))';
+    // Unlike background-position percentages, these lengths are relative to the
+    // actual logo size even when the GIF and viewport are exactly the same size.
+    const metadata = JSON.stringify({ size, frame: { mode: frame.mode, zoom: frame.zoom, x: frame.x, y: frame.y } });
+    return START + '\n/* stss-gif: ' + metadata + ' */\n' + SELECTOR + ' {\n'
+        + '    --stss-logo-size: min(' + size + 'px, 50vw);\n'
+        + '    content: url("' + BLANK_PIXEL + '") !important;\n'
+        + '    width: var(--stss-logo-size) !important;\n'
+        + '    height: var(--stss-logo-size) !important;\n'
+        + '    background-color: transparent !important;\n'
+        + '    background-image: url("' + gif.image + '") !important;\n'
+        + '    background-repeat: no-repeat !important;\n'
+        + '    background-size: ' + n(rect.width / OUTPUT * 100) + '% ' + n(rect.height / OUTPUT * 100) + '% !important;\n'
+        + '    background-position: ' + position(rect.left) + ' ' + position(rect.top) + ' !important;\n'
+        + '}\n' + END;
+}
+
 export function splitCss(css) {
     const start = css.indexOf(START), end = css.indexOf(END);
     if (start === -1 && end === -1) return { outside: css, managed: null };
@@ -105,6 +154,17 @@ export function splitCss(css) {
 }
 export function parseManaged(block) {
     if (!block) return { enabled: false, image: null, size: 150 };
+    const animated = block.match(/\/\* stss-gif: (\{[^\n]*\}) \*\//)?.[1];
+    if (animated) {
+        let metadata;
+        try { metadata = JSON.parse(animated); }
+        catch { throw new Error('无法读取 GIF 裁剪设置。'); }
+        const image = block.match(/background-image:\s*url\("(data:image\/gif;base64,[A-Za-z0-9+/=]+)"\)/)?.[1];
+        if (!Number.isInteger(metadata.size) || metadata.size < 64 || metadata.size > 320)
+            throw new Error('无法读取 GIF 显示尺寸。');
+        const gif = validatedGif(image);
+        return { enabled: true, image: gif.image, size: metadata.size, frame: normalizeGifFrame(metadata.frame, gif), format: 'gif' };
+    }
     const image = block.match(/content:\s*url\("(data:image\/png;base64,[A-Za-z0-9+/=]+)"\)/)?.[1];
     const size = Number(block.match(/width:\s*min\((\d+)px,\s*50%\)/)?.[1]);
     if (!image || !Number.isInteger(size) || size < 64 || size > 320) {
@@ -179,20 +239,24 @@ export async function registerRoutes(router, { dataRoot, publicRoot }) {
             const { managed } = splitCss((await current()).text);
             return parseManaged(managed);
         });
-        res.json({ version: '0.1.1', ...state });
+        res.json({ version: '0.2.0', ...state });
     }));
     router.post('/save', admin, handled(async (req, res) => {
         const size = req.body?.size;
         if (!Number.isInteger(size) || size < 64 || size > 320) throw new Error('显示尺寸须为 64–320 px 的整数。');
-        const image = validatedPng(req.body?.image);
+        const isAnimated = typeof req.body?.image === 'string' && req.body.image.startsWith(GIF_PREFIX);
+        const gif = isAnimated ? validatedGif(req.body.image) : null;
+        const frame = gif ? normalizeGifFrame(req.body.frame, gif) : null;
+        const image = gif ? gif.image : validatedPng(req.body?.image);
+        const block = gif ? makeGifBlock(gif, size, frame) : makeBlock(image, size);
         await serialized(async () => {
             const entry = await current();
             const { outside } = splitCss(entry.text);
-            const text = outside + '\n' + makeBlock(image, size) + '\n';
+            const text = outside + '\n' + block + '\n';
             if (Buffer.byteLength(text) > MAX_CSS) throw new Error('保存后 user.css 将超出安全大小限制。');
             await atomicWrite(filename, text, entry.mode);
         });
-        res.json({ enabled: true, size, image });
+        res.json({ enabled: true, size, image, ...(gif ? { format: 'gif', frame } : {}) });
     }));
     router.post('/reset', admin, handled(async (_, res) => {
         await serialized(async () => {

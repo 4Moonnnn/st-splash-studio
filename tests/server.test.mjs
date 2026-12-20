@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, readFile, writeFile, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { validatedPng, splitCss, makeBlock, registerRoutes } from '../server.mjs';
+import { validatedPng, validatedGif, normalizeGifFrame, makeGifBlock, parseManaged, splitCss, makeBlock, registerRoutes } from '../server.mjs';
 import { dataUrl } from './png-helper.mjs';
-import { makeFrame, moveFrame, zoomFrame } from '../crop.js';
+import { makeFrame, moveFrame, zoomFrame, frameRect } from '../crop.js';
+import { inspectGif, isGif, MAX_GIF_BYTES } from '../gif.js';
+import { gifData, gifBytes } from './gif-helper.mjs';
 
 const image = dataUrl();
 function createRouter() {
@@ -105,4 +107,62 @@ test('crop math centers and scales without losing entire image', () => {
     moveFrame(contain, 99999, -99999);
     assert.ok(contain.x < 99999 && contain.y > -99999);
     zoomFrame(contain, .0001); assert.equal(contain.zoom, .15);
+});
+
+test('GIF parser keeps two frames byte-for-byte, rejects malformed, oversized, and unsafe payloads', () => {
+    assert.equal(isGif(gifBytes()), true);
+    assert.deepEqual(inspectGif(gifBytes()), { width: 8, height: 4, frames: 2 });
+    assert.equal(validatedGif(gifData).image, gifData);
+    assert.throws(() => validatedGif(gifData + '";body{display:none}'));
+    assert.throws(() => inspectGif(gifBytes().subarray(0, gifBytes().length - 1)));
+    assert.throws(() => inspectGif(new Uint8Array(MAX_GIF_BYTES + 1)));
+    const oversized = gifBytes(); oversized.writeUInt16LE(4096, 6);
+    assert.throws(() => inspectGif(oversized));
+    const offscreen = gifBytes(); const descriptor = offscreen.indexOf(0x2c); offscreen.writeUInt16LE(10, descriptor+1);
+    assert.throws(() => inspectGif(offscreen));
+});
+test('GIF crop CSS applies equivalent position on differently sized screens, preserves metadata', () => {
+    const gif = validatedGif(gifData);
+    const frame = normalizeGifFrame({ mode: 'contain', zoom: 1, x: 32, y: -16 }, gif);
+    assert.deepEqual(frameRect(frame), { width: 512, height: 256, left: 32, top: 112 });
+    const block = makeGifBlock(gif, 192, frame);
+    assert.match(block, /background-size: 100% 50%/);
+    assert.match(block, /background-position: calc\(0.0625 \* var\(--stss-logo-size\)\) calc\(0.21875 \* var\(--stss-logo-size\)\)/);
+    const state = parseManaged(block);
+    assert.equal(state.format, 'gif'); assert.equal(state.image, gifData); assert.equal(state.size, 192);
+    assert.deepEqual(state.frame, frame);
+    assert.throws(() => normalizeGifFrame({ mode: 'contain', zoom: 999, x: 0, y: 0 }, gif));
+    assert.throws(() => normalizeGifFrame({ mode: 'contain', zoom: 1, x: '0);', y: 0 }, gif));
+    assert.throws(() => normalizeGifFrame({ mode: 'contain', zoom: 1, x: 99999, y: 0 }, gif));
+});
+test('GIF save, reload, crop adjustment, PNG switch and restore preserve user CSS', async t => {
+    const { router, dataRoot, publicRoot, userCss, fallback } = await fixture(t);
+    const original = await readFile(fallback, 'utf8');
+    const frame = { mode: 'cover', zoom: 1.5, x: 25, y: -35 };
+    const save = await router.request('POST', '/save', { image: gifData, size: 240, frame });
+    assert.equal(save.status, 200); assert.equal(save.body.format, 'gif');
+    let css = await readFile(userCss, 'utf8');
+    assert.ok(css.includes(gifData)); assert.equal(splitCss(css).outside, original);
+    const restart = createRouter(); await registerRoutes(restart, { dataRoot, publicRoot });
+    const loaded = (await restart.request('GET', '/state')).body;
+    assert.equal(loaded.version, '0.2.0'); assert.equal(loaded.image, gifData);
+    assert.equal(loaded.frame.mode, 'cover'); assert.equal(loaded.frame.zoom, 1.5); assert.equal(loaded.frame.x, 25);
+    assert.equal((await restart.request('POST', '/save', { image: gifData, size: 140, frame: { ...frame, x: -12 } })).status, 200);
+    assert.equal((await restart.request('GET', '/state')).body.frame.x, -12);
+    assert.equal((await restart.request('POST', '/save', { image, size: 150 })).status, 200);
+    css = await readFile(userCss, 'utf8');
+    assert.ok(!css.includes(gifData)); assert.equal(splitCss(css).outside, original);
+    assert.equal((await restart.request('GET', '/state')).body.image, image);
+    assert.equal((await restart.request('POST', '/save', { image: gifData, size: 150, frame })).status, 200);
+    assert.equal((await restart.request('POST', '/reset', {})).status, 200);
+    assert.equal(await readFile(userCss, 'utf8'), original);
+});
+test('GIF save rejects non-admin, invalid crop and malformed bytes without touching CSS', async t => {
+    const { router, userCss } = await fixture(t);
+    const frame = { mode: 'contain', zoom: 1, x: 0, y: 0 };
+    assert.equal((await router.request('POST', '/save', { image: gifData, size: 150, frame }, false)).status, 403);
+    assert.equal((await router.request('POST', '/save', { image: gifData, size: 150 })).status, 400);
+    assert.equal((await router.request('POST', '/save', { image: gifData, size: 150, frame: { ...frame, x: 'injection' } })).status, 400);
+    assert.equal((await router.request('POST', '/save', { image: gifData.replace(/7$/, '0'), size: 150, frame })).status, 400);
+    await assert.rejects(readFile(userCss), { code: 'ENOENT' });
 });

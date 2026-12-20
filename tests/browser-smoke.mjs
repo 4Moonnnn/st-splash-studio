@@ -9,6 +9,7 @@ import { createRequire } from 'node:module';
 const { chromium } = createRequire(import.meta.url)('playwright');
 import { registerRoutes } from '../server.mjs';
 import { png } from './png-helper.mjs';
+import { gifBytes, gifData } from './gif-helper.mjs';
 
 const root = path.dirname(fileURLToPath(new URL('../package.json', import.meta.url)));
 const tmp = await mkdtemp(path.join(os.tmpdir(), 'stss-browser-'));
@@ -39,7 +40,7 @@ const server = http.createServer(async (req,res) => {
         if(req.url==='/'){res.setHeader('Content-Type','text/html');res.end(html);return;}
         if(req.url==='/img/logo.png'){res.setHeader('Content-Type','image/png');res.end(png({color:[34,115,220,255]}));return;}
         if(req.url==='/css/user.css'){res.setHeader('Content-Type','text/css');res.setHeader('Cache-Control','no-store');res.end(await readFile(cssFile).catch(()=>Buffer.from(original)));return;}
-        if(['/index.js','/crop.js','/style.css'].includes(req.url)){res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':'text/css');res.end(await readFile(path.join(root,req.url.slice(1))));return;}
+        if(['/index.js','/crop.js','/gif.js','/style.css'].includes(req.url)){res.setHeader('Content-Type',req.url.endsWith('.js')?'text/javascript':'text/css');res.end(await readFile(path.join(root,req.url.slice(1))));return;}
         res.statusCode=404;res.end();
     }catch(error){res.statusCode=500;res.end(String(error));}
 });
@@ -82,7 +83,43 @@ try {
     await page.reload();
     assert.equal(await page.locator('#loader .splash-logo').evaluate(img=>getComputedStyle(img).content),'normal');
     assert.equal(await readFile(cssFile,'utf8'),original);
+    // Check actual animation after save/reload, not just the CSS URL type.
+    await page.getByText('开屏工坊 · Splash Studio',{exact:true}).click();
+    await page.getByText('当前使用酒馆默认图标',{exact:true}).waitFor();
+    await page.locator('.stss-file').setInputFiles({name:'animation.gif',mimeType:'image/gif',buffer:gifBytes()});
+    await page.getByText('有未保存的修改',{exact:true}).waitFor();
+    await page.locator('.stss-gif-layer img').waitFor();
+    assert.equal(await page.locator('.stss-gif-layer img').getAttribute('src'),gifData);
+    await page.getByRole('button',{name:'填满画布'}).click();
+    await page.locator('#stss-zoom').fill('150');
+    await page.locator('#stss-size').fill('180');
+    await page.getByRole('button',{name:'全屏预览'}).click();
+    await page.locator('dialog .stss-full-gif img').waitFor();
+    assert.equal(await page.locator('dialog .stss-full-gif img').getAttribute('src'),gifData);
+    await page.getByRole('button',{name:'退出预览'}).click();
+    await page.getByRole('button',{name:'保存开屏'}).click();
+    await page.getByText('已保存。刷新酒馆即可看到新图标。',{exact:true}).waitFor();
+    await page.reload();
+    const startup = page.locator('#loader .splash-logo');
+    const gifStyle=await startup.evaluate(img=>({background:getComputedStyle(img).backgroundImage,width:getComputedStyle(img).width,height:getComputedStyle(img).height}));
+    assert.ok(gifStyle.background.includes(gifData));
+    assert.equal(gifStyle.width,'180px'); assert.equal(gifStyle.height,'180px');
+    await page.waitForTimeout(300);
+    const distinctFrames = new Set();
+    for (let i=0;i<8;i++) {
+        distinctFrames.add((await startup.screenshot()).toString('base64'));
+        await page.waitForTimeout(70);
+    }
+    assert.ok(distinctFrames.size > 1, 'Startup GIF should visually change frames');
+    await page.getByText('开屏工坊 · Splash Studio',{exact:true}).click();
+    await page.getByText('已启用自定义开屏',{exact:true}).waitFor();
+    assert.equal(await page.locator('#stss-zoom').inputValue(),'150');
+    assert.equal(await page.locator('#stss-size').inputValue(),'180');
+    await page.getByRole('button',{name:'恢复默认'}).click();
+    await page.getByText('已恢复默认。刷新页面后生效。',{exact:true}).waitFor();
+    assert.equal(await readFile(cssFile,'utf8'),original);
     assert.deepEqual(errors,[]);
+    console.log('PASS: animated GIF retains frames, crop, preview, reload, and restore.');
     console.log('PASS: upload, cover, zoom, drag, full-screen preview, save, initial startup CSS after reload, persistent state, restore.');
     // Narrow-screen layout does not overflow.
     const mobile=await browser.newPage({viewport:{width:375,height:812},isMobile:true,hasTouch:true});
