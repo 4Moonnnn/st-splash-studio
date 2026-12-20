@@ -2,7 +2,7 @@
 
 在 SillyTavern 的「扩展」菜单里编辑启动屏 Logo，不必为每次换图片手动修改容器文件。
 
-> **v0.1.0 · 预览版**：面向 SillyTavern 1.19.1（release 源码）的启动屏及持久化 user.css 机制。更旧或未来版本未验证。安装需要前端扩展和服务端插件两部分。
+> **v0.1.1 · 预览版**：最低 SillyTavern **1.18.0**。已对照 1.18.0 / 1.19.0 / 1.19.1 release 源码中的启动屏及持久化 user.css 机制；尚未完成真实酒馆实机验证。1.17.0 已有启动 Logo，但没有将 `data/_css/user.css` 提前载入的中间件，本项目暂不支持。安装需要前端扩展和服务端插件两部分。
 
 ## 功能
 
@@ -124,7 +124,7 @@ npx playwright install chromium
 CHROMIUM_PATH=/path/to/chrome node tests/browser-smoke.mjs
 ```
 
-首次提交已通过 7 项 Node.js 自动测试。浏览器冒烟测试已编写，但初始开发环境缺少可执行的 Chromium，未能完成实机浏览器验证；还需在真实 SillyTavern 1.19.1 / Docker 环境确认首次启动画面及不同浏览器兼容性。因此该版本标为预览版。
+首次提交已通过 7 项 Node.js 自动测试。浏览器冒烟测试已编写，但初始开发环境缺少可执行的 Chromium，未能完成实机浏览器验证；还需在真实 SillyTavern 1.18.0 / 1.19.1 及 Docker 环境确认首次启动画面及不同浏览器兼容性。因此该版本标为预览版。
 
 ## 参考
 

@@ -179,7 +179,7 @@ export async function registerRoutes(router, { dataRoot, publicRoot }) {
             const { managed } = splitCss((await current()).text);
             return parseManaged(managed);
         });
-        res.json({ version: '0.1.0', ...state });
+        res.json({ version: '0.1.1', ...state });
     }));
     router.post('/save', admin, handled(async (req, res) => {
         const size = req.body?.size;

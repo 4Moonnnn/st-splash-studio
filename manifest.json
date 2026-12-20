@@ -6,8 +6,8 @@
   "js": "index.js",
   "css": "style.css",
   "author": "4Moonnnn",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "homePage": "https://github.com/4Moonnnn/st-splash-studio",
   "auto_update": false,
-  "minimum_client_version": "1.19.1"
+  "minimum_client_version": "1.18.0"
 }
